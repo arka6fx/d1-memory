@@ -1,3 +1,4 @@
+import { duplicatesOf } from "./duplicates.ts"
 import { markAllForgotten, markForgotten, wasForgotten } from "./forgotten.ts"
 import { rrf } from "./rrf.ts"
 import type { D1Like, Embed, Memory, MemorySource, Recalled, VectorIndex } from "./types.ts"
@@ -16,6 +17,11 @@ export type MemoryOptions = {
    * burying an old memory that matches well. 0 turns it off.
    */
   recency?: { weight: number; halfLifeDays: number }
+  /**
+   * Show a fact saved twice in nearly the same words once, as its fuller copy. Default
+   * true.
+   */
+  mergeDuplicates?: boolean
   now?: () => number
   newId?: () => string
 }
@@ -106,6 +112,7 @@ export function createMemory(options: MemoryOptions) {
   const k = options.k ?? 60
   const recency = options.recency ?? { weight: 0.001, halfLifeDays: 90 }
   const now = options.now ?? Date.now
+  const mergeDuplicates = options.mergeDuplicates ?? true
   const newId = options.newId ?? (() => crypto.randomUUID())
 
   async function addVector(id: string, owner: string, text: string): Promise<boolean> {
@@ -302,16 +309,24 @@ export function createMemory(options: MemoryOptions) {
       keywordBranch(owner, query, at),
       exactBranch(owner, query, at),
     ])
-    const fused = rrf({ vector, keyword, exact }, k)
     // The vector index can hold stale ids (a deleted or superseded memory): D1 decides.
-    const rows = await rowsByIds(
-      owner,
-      fused.map((f) => f.id),
-      at,
-    )
+    const rows = await rowsByIds(owner, [...new Set([...vector, ...keyword, ...exact])], at)
+    // Newest first, so that of two equal copies the newer is kept. A copy from outside
+    // is never merged with one of the person's own.
+    const copies = mergeDuplicates
+      ? duplicatesOf(
+          [...rows.values()]
+            .sort((a, b) => b.updated_at - a.updated_at)
+            .map((r) => ({ id: r.id, text: r.text, group: r.source === "outside" ? "outside" : "own" })),
+        )
+      : new Map<string, string>()
+    // Each list keeps a fact at its best place, under the copy that is shown.
+    const merged = (ids: string[]) => [
+      ...new Set(ids.filter((id) => rows.has(id)).map((id) => copies.get(id) ?? id)),
+    ]
+    const fused = rrf({ vector: merged(vector), keyword: merged(keyword), exact: merged(exact) }, k)
     const day = 86_400_000
     return fused
-      .filter((f) => rows.has(f.id))
       .map((f) => {
         const row = rows.get(f.id)!
         const age = Math.max(0, at - row.updated_at) / day

@@ -6,11 +6,11 @@ Vector search alone misses names, codes and dates ("QX7P2K", "Biscuit"); keyword
 
 ```
 query ─┬─ vector   (Vectorize, cosine, filtered by owner) ─┐
-       ├─ keyword  (D1 FTS5, BM25; topic and text)          ├─ RRF (k = 60) → + small recency boost → D1 check → results
+       ├─ keyword  (D1 FTS5, BM25; topic and text)          ├─ RRF (k = 60) → + small recency boost → results
        └─ exact    (topic name, or the text verbatim)      ─┘
 ```
 
-D1 is the source of truth: a vector the index still holds for a deleted or replaced memory is dropped at the end.
+D1 is the source of truth: a vector the index still holds for a deleted or replaced memory is dropped before the fusion. A fact saved twice in nearly the same words is shown once, as its fuller copy (`mergeDuplicates: false` to see both).
 
 - **Facts that change:** give a memory a `topic` ("home_city") and a newer one replaces it. The old row is kept as `superseded` for export, and its vector is removed. `forget` on the new one deletes the old ones too.
 - **Facts that expire:** `forgetAfter` leaves a memory out of recall after a date.
