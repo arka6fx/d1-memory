@@ -105,7 +105,10 @@ export function createMemory(options: MemoryOptions) {
     }
   }
 
-  /** Save a fact. Same text again is a no-op; the same topic replaces the older fact. */
+  /**
+   * Save a fact. Same text again is a no-op; the same topic replaces the older fact.
+   * What came from outside never replaces what didn't: both are kept.
+   */
   async function remember(owner: string, input: RememberInput): Promise<Memory> {
     const text = firstChars(input.text.trim(), MAX_MEMORY_CHARS)
     if (!text) throw new Error("A memory needs text.")
@@ -115,27 +118,36 @@ export function createMemory(options: MemoryOptions) {
       .prepare(`SELECT * FROM memories WHERE owner = ? AND text = ? AND ${ALIVE} LIMIT 1`)
       .bind(owner, text, at)
       .first<Row>()
-    if (same) return toMemory(same)
+    const source = input.source ?? "user"
+    const own = source !== "outside"
+    // Unless the person (or the agent, from them) now says what was only read outside:
+    // then it's saved again as theirs, replacing the outside copy.
+    const confirmed = same && own && same.source === "outside"
+    if (same && !confirmed) return toMemory(same)
 
-    const topic = input.topic ? normalizeTopic(input.topic) : null
+    const topic = input.topic ? normalizeTopic(input.topic) : confirmed ? same.topic : null
     const row: Row = {
       id: newId(),
       owner,
       text,
       topic,
-      source: input.source ?? "user",
+      source,
       forget_after: input.forgetAfter ?? null,
       created_at: at,
       updated_at: at,
     }
-    const older = topic
+    const sameTopic = topic
       ? (
           await db
-            .prepare("SELECT id FROM memories WHERE owner = ? AND topic = ? AND status = 'active'")
+            .prepare(
+              `SELECT id, source FROM memories WHERE owner = ? AND topic = ? AND status = 'active'`,
+            )
             .bind(owner, topic)
-            .all<{ id: string }>()
-        ).results.map((r) => r.id)
+            .all<{ id: string; source: MemorySource }>()
+        ).results
       : []
+    const older = sameTopic.filter((r) => own || r.source === "outside").map((r) => r.id)
+    if (confirmed && !older.includes(same.id)) older.push(same.id)
 
     const insert = db
       .prepare(
