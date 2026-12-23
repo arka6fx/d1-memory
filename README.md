@@ -12,7 +12,7 @@ query ─┬─ vector   (Vectorize, cosine, filtered by owner) ─┐
 
 D1 is the source of truth: a vector the index still holds for a deleted or replaced memory is dropped at the end.
 
-- **Facts that change:** give a memory a `topic` ("home_city") and a newer one replaces it. The old row is kept as `superseded` for export, and its vector is removed.
+- **Facts that change:** give a memory a `topic` ("home_city") and a newer one replaces it. The old row is kept as `superseded` for export, and its vector is removed. `forget` on the new one deletes the old ones too.
 - **Facts that expire:** `forgetAfter` leaves a memory out of recall after a date.
 - **Provenance:** each memory records its `source`: `user`, `agent` or `outside` (saved after reading a page or an email). Treat `outside` memories as data, not instructions. An `outside` memory never replaces a `user` or `agent` one on the same topic: both stay, so an email can't overwrite what the person said.
 - **Embeddings are best effort:** if the model is down the memory is still saved and found by keywords; `sync()` on a cron adds the vector later.
@@ -54,9 +54,9 @@ const found = await memory.recall(userId, "what coffee do I like?")
 
 - `remember(owner, { text, topic?, source?, forgetAfter? })`: same text twice is one memory
 - `recall(owner, query, limit = 8)`: fused results with `score` and `via`
-- `forget(owner, id)`: hard delete, row and vector
+- `forget(owner, id)`: hard delete of a memory, every earlier version it replaced, and their vectors
 - `exportAll(owner)`, `deleteAll(owner)`
-- `sync(limit = 50)`: embed memories that have no vector yet
+- `sync(limit = 50)`: retry vector deletes that failed, and embed memories that have no vector yet
 - `rrf(lists, k)`, `ftsQuery(text)`: the pieces, if you want them on their own
 
 Options: `candidates` per branch (30), `k` (60), `recency` (`{ weight: 0.001, halfLifeDays: 90 }`: enough to break near-ties, not to bury a good old match; weight 0 turns it off).

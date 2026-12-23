@@ -1,11 +1,15 @@
 // Test doubles: D1 over node:sqlite (with the real migration), an in-memory vector index
 // with cosine similarity, and a tiny embedder where related words share a dimension.
-import { readFileSync } from "node:fs"
+import { readFileSync, readdirSync } from "node:fs"
 import { DatabaseSync, type SQLInputValue } from "node:sqlite"
 
 import type { D1Like, D1Statement, Embed, VectorIndex } from "../src/types.ts"
 
-const MIGRATION = readFileSync(new URL("../migrations/0001_memories.sql", import.meta.url), "utf8")
+const MIGRATIONS = new URL("../migrations/", import.meta.url)
+const MIGRATION = readdirSync(MIGRATIONS)
+  .sort()
+  .map((name) => readFileSync(new URL(name, MIGRATIONS), "utf8"))
+  .join("\n")
 
 export function sqliteD1(): D1Like & { raw: DatabaseSync } {
   const db = new DatabaseSync(":memory:")

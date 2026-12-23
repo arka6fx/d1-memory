@@ -1,5 +1,5 @@
 // A Worker that gives an agent long-term memory. Bindings (see wrangler.example.toml):
-// DB (D1, with migrations/0001_memories.sql applied), MEMORY_INDEX (Vectorize, 768
+// DB (D1, with the migrations/ folder applied), MEMORY_INDEX (Vectorize, 768
 // dimensions, cosine, metadata index on "owner") and AI (Workers AI).
 import { createMemory, workersAiEmbed, type AiLike, type D1Like, type VectorIndex } from "../src/index.ts"
 
