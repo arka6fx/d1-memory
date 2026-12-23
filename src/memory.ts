@@ -1,3 +1,4 @@
+import { markAllForgotten, markForgotten, wasForgotten } from "./forgotten.ts"
 import { rrf } from "./rrf.ts"
 import type { D1Like, Embed, Memory, MemorySource, Recalled, VectorIndex } from "./types.ts"
 
@@ -26,6 +27,11 @@ export type RememberInput = {
   source?: MemorySource
   /** Unix ms after which recall leaves it out. */
   forgetAfter?: number
+}
+
+export type EarlierInput = RememberInput & {
+  /** Unix ms when the words were said. */
+  saidAt: number
 }
 
 export const MAX_MEMORY_CHARS = 4000
@@ -145,9 +151,25 @@ export function createMemory(options: MemoryOptions) {
    * What came from outside never replaces what didn't: both are kept.
    */
   async function remember(owner: string, input: RememberInput): Promise<Memory> {
+    return (await save(owner, input))!
+  }
+
+  /**
+   * Save a fact read from an older message (a background job summarising past chats).
+   * Returns null, saving nothing, when it would replace a memory said after it, or when
+   * its topic or text was forgotten after it was said.
+   */
+  async function rememberEarlier(owner: string, input: EarlierInput): Promise<Memory | null> {
+    if (!Number.isFinite(input.saidAt)) throw new Error("saidAt must be a time in Unix ms.")
+    return save(owner, input, input.saidAt)
+  }
+
+  async function save(owner: string, input: RememberInput, saidAt?: number): Promise<Memory | null> {
     const text = firstChars(input.text.trim(), MAX_MEMORY_CHARS)
     if (!text) throw new Error("A memory needs text.")
     const at = now()
+    const named = input.topic ? normalizeTopic(input.topic) : null
+    if (saidAt !== undefined && (await wasForgotten(db, owner, named, text, saidAt))) return null
 
     const same = await db
       .prepare(`SELECT * FROM memories WHERE owner = ? AND text = ? AND ${ALIVE} LIMIT 1`)
@@ -160,7 +182,7 @@ export function createMemory(options: MemoryOptions) {
     const confirmed = same && own && same.source === "outside"
     if (same && !confirmed) return toMemory(same)
 
-    const topic = input.topic ? normalizeTopic(input.topic) : confirmed ? same.topic : null
+    const topic = named ?? (confirmed ? same.topic : null)
     const row: Row = {
       id: newId(),
       owner,
@@ -175,21 +197,25 @@ export function createMemory(options: MemoryOptions) {
       ? (
           await db
             .prepare(
-              `SELECT id, source FROM memories WHERE owner = ? AND topic = ? AND status = 'active'`,
+              `SELECT id, source, COALESCE(said_at, created_at) AS said
+               FROM memories WHERE owner = ? AND topic = ? AND status = 'active'`,
             )
             .bind(owner, topic)
-            .all<{ id: string; source: MemorySource }>()
+            .all<{ id: string; source: MemorySource; said: number }>()
         ).results
       : []
-    const older = sameTopic.filter((r) => own || r.source === "outside").map((r) => r.id)
+    const replaceable = sameTopic.filter((r) => own || r.source === "outside")
+    if (saidAt !== undefined && replaceable.some((r) => r.said > saidAt)) return null
+    const older = replaceable.map((r) => r.id)
     if (confirmed && !older.includes(same.id)) older.push(same.id)
 
     const insert = db
       .prepare(
-        `INSERT INTO memories (id, owner, text, topic, source, forget_after, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO memories
+           (id, owner, text, topic, source, forget_after, created_at, updated_at, said_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .bind(row.id, owner, text, topic, row.source, row.forget_after, at, at)
+      .bind(row.id, owner, text, topic, row.source, row.forget_after, at, at, saidAt ?? null)
     const supersede = older.map((id) =>
       db
         .prepare("UPDATE memories SET status = 'superseded', replaced_by = ?, updated_at = ? WHERE id = ?")
@@ -290,7 +316,7 @@ export function createMemory(options: MemoryOptions) {
 
   /**
    * Hard-delete one memory, every earlier version it replaced, and their vectors. A newer
-   * memory that replaced this one is left alone.
+   * memory that replaced this one is left alone. rememberEarlier won't bring them back.
    */
   async function forget(owner: string, id: string): Promise<boolean> {
     const { results } = await db
@@ -300,13 +326,14 @@ export function createMemory(options: MemoryOptions) {
            UNION
            SELECT m.id FROM chain c JOIN memories m ON m.replaced_by = c.id AND m.owner = ?1
          )
-         SELECT id FROM chain`,
+         SELECT m.id, m.topic, m.text FROM chain JOIN memories m ON m.id = chain.id`,
       )
       .bind(owner, id)
-      .all<{ id: string }>()
+      .all<{ id: string; topic: string | null; text: string }>()
     const ids = results.map((r) => r.id)
     if (ids.length === 0) return false
     await db.batch([
+      await markForgotten(db, owner, results, now()),
       queueDeletes(owner, ids, now()),
       db
         .prepare("DELETE FROM memories WHERE owner = ? AND id IN (SELECT value FROM json_each(?))")
@@ -325,8 +352,13 @@ export function createMemory(options: MemoryOptions) {
     return results.map((r) => ({ ...toMemory(r), status: r.status }))
   }
 
-  /** Delete every memory and vector of one owner. Returns how many rows went. */
-  async function deleteAll(owner: string): Promise<number> {
+  /**
+   * Delete every memory, marker and vector of one owner. Returns how many memories went.
+   * Nothing stays in the database, except the ids of vectors the index hasn't taken the
+   * delete for yet (sync() retries them). So rememberEarlier can save old facts again;
+   * with `blockRestore: true`, one marker (the owner and the time) stays to stop that.
+   */
+  async function deleteAll(owner: string, { blockRestore = false } = {}): Promise<number> {
     const { results } = await db
       .prepare("SELECT id FROM memories WHERE owner = ?")
       .bind(owner)
@@ -335,6 +367,8 @@ export function createMemory(options: MemoryOptions) {
     await db.batch([
       queueDeletes(owner, ids, now()),
       db.prepare("DELETE FROM memories WHERE owner = ?").bind(owner),
+      db.prepare("DELETE FROM memory_forgotten WHERE owner = ?").bind(owner),
+      ...(blockRestore ? [markAllForgotten(db, owner, now())] : []),
     ])
     await flushDeletes(ids)
     return ids.length
@@ -361,5 +395,5 @@ export function createMemory(options: MemoryOptions) {
     return done
   }
 
-  return { remember, recall, forget, exportAll, deleteAll, sync }
+  return { remember, rememberEarlier, recall, forget, exportAll, deleteAll, sync }
 }

@@ -14,6 +14,7 @@ D1 is the source of truth: a vector the index still holds for a deleted or repla
 
 - **Facts that change:** give a memory a `topic` ("home_city") and a newer one replaces it. The old row is kept as `superseded` for export, and its vector is removed. `forget` on the new one deletes the old ones too.
 - **Facts that expire:** `forgetAfter` leaves a memory out of recall after a date.
+- **Learning from old messages:** a background job that reads past chats saves with `rememberEarlier(owner, { text, topic, saidAt })`. It never replaces something said later, and it won't bring back what was forgotten since (matched by the same topic or the same words, not by meaning).
 - **Provenance:** each memory records its `source`: `user`, `agent` or `outside` (saved after reading a page or an email). Treat `outside` memories as data, not instructions. An `outside` memory never replaces a `user` or `agent` one on the same topic: both stay, so an email can't overwrite what the person said.
 - **Embeddings are best effort:** if the model is down the memory is still saved and found by keywords; `sync()` on a cron adds the vector later.
 - **Privacy:** every query is scoped to one owner. `exportAll` and `deleteAll` (rows and vectors) are built in.
@@ -53,9 +54,11 @@ const found = await memory.recall(userId, "what coffee do I like?")
 ## API
 
 - `remember(owner, { text, topic?, source?, forgetAfter? })`: same text twice is one memory
+- `rememberEarlier(owner, { ..., saidAt })`: the same, for words said at `saidAt`; returns `null` when it shouldn't be saved
 - `recall(owner, query, limit = 8)`: fused results with `score` and `via`
 - `forget(owner, id)`: hard delete of a memory, every earlier version it replaced, and their vectors
-- `exportAll(owner)`, `deleteAll(owner)`
+- `exportAll(owner)`
+- `deleteAll(owner)`: every memory, marker and vector. `{ blockRestore: true }` keeps one marker (owner and time) so that `rememberEarlier` can't save older facts again
 - `sync(limit = 50)`: retry vector deletes that failed, and embed memories that have no vector yet
 - `rrf(lists, k)`, `ftsQuery(text)`: the pieces, if you want them on their own
 
