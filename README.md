@@ -61,7 +61,7 @@ const found = await memory.recall(userId, "what coffee do I like?")
 
 Options: `candidates` per branch (30), `k` (60), `recency` (`{ weight: 0.001, halfLifeDays: 90 }`: enough to break near-ties, not to bury a good old match; weight 0 turns it off).
 
-User text never reaches FTS5 or `LIKE` as syntax: words are quoted for `MATCH`, and `%`/`_` are escaped.
+User text never reaches FTS5 as syntax: words are quoted for `MATCH`, and the verbatim search uses `instr()`, which has no wildcards.
 
 ## Tests
 

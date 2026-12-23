@@ -11,7 +11,15 @@ export function sqliteD1(): D1Like & { raw: DatabaseSync } {
   const db = new DatabaseSync(":memory:")
   db.exec(MIGRATION)
   const statement = (sql: string, values: unknown[] = []): D1Statement & { exec(): unknown } => {
-    const args = () => values as SQLInputValue[]
+    const args = () => {
+      // D1's own limits, which plain SQLite doesn't have.
+      if (values.length > 100) throw new Error("D1_ERROR: too many SQL variables")
+      const long = (v: unknown) => typeof v === "string" && Buffer.byteLength(v) > 50
+      if (/\bLIKE\b/i.test(sql) && values.some(long)) {
+        throw new Error("D1_ERROR: LIKE or GLOB pattern too complex")
+      }
+      return values as SQLInputValue[]
+    }
     return {
       bind: (...next: unknown[]) => statement(sql, next),
       exec: () => db.prepare(sql).run(...args()),
