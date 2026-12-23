@@ -376,3 +376,37 @@ test("topics written differently are one topic", async () => {
     [["Lives in Delhi", "home_city"]],
   )
 })
+
+test("a fact saved twice takes one place, as its fuller copy", async () => {
+  const { memory } = setup()
+  await memory.remember("ana", { text: "Drinks an oat latte every morning" })
+  await memory.remember("ana", { text: "Drinks an oat latte every morning before work" })
+  const out = await memory.recall("ana", "latte")
+  assert.deepEqual(
+    out.map((m) => m.text),
+    ["Drinks an oat latte every morning before work"],
+  )
+  assert.equal((await memory.exportAll("ana")).length, 2)
+})
+
+test("facts that differ are never merged", async () => {
+  const { memory } = setup()
+  const pairs = [
+    ["The gym class is on Monday at 6", "The gym class is on Monday at 7"],
+    ["Is happy eating dairy at dinner time", "Is not happy eating dairy at dinner time"],
+    ["Owes money to Ben since the trip", "Ben owes money to since the trip"],
+    ["Dinner with Priya is at the harbour on Friday", "Dinner with Rohan is at the harbour on Friday"],
+  ]
+  for (const [i, [a, b]] of pairs.entries()) {
+    await memory.remember(`u${i}`, { text: a! })
+    await memory.remember(`u${i}`, { text: b! })
+    assert.equal((await memory.recall(`u${i}`, "the gym dairy money dinner")).length, 2, a)
+  }
+})
+
+test("an outside copy isn't merged with the person's own", async () => {
+  const { memory } = setup()
+  await memory.remember("ana", { text: "Parcel arrives at the front desk" })
+  await memory.remember("ana", { text: "Parcel arrives at the front desk on Friday", source: "outside" })
+  assert.equal((await memory.recall("ana", "parcel")).length, 2)
+})
