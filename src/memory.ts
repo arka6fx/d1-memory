@@ -42,6 +42,8 @@ type Row = {
 }
 
 const ALIVE = "status = 'active' AND (forget_after IS NULL OR forget_after > ?)"
+/** Words of one query that go into the keyword search: a pasted page stays a small query. */
+const MAX_QUERY_WORDS = 32
 const STOPWORDS = new Set(
   "a an and are as at be by did do does for from has have how i in is it me my of on or our so that the their them they this to was we were what when where which who why will with you your".split(
     " ",
@@ -68,11 +70,15 @@ export function ftsQuery(query: string): string | null {
     .split(/[^\p{L}\p{N}]+/u)
     .filter((w) => w.length > 1 && !STOPWORDS.has(w))
   if (words.length === 0) return null
-  return [...new Set(words)].map((w) => `"${w}"*`).join(" OR ")
+  return [...new Set(words)]
+    .slice(0, MAX_QUERY_WORDS)
+    .map((w) => `"${w}"*`)
+    .join(" OR ")
 }
 
-function likeEscape(text: string): string {
-  return text.replace(/[\\%_]/g, (c) => `\\${c}`)
+/** The first n characters, never half of an emoji. */
+function firstChars(text: string, n: number): string {
+  return text.length <= n ? text : Array.from(text).slice(0, n).join("")
 }
 
 function normalizeTopic(topic: string): string {
@@ -101,7 +107,7 @@ export function createMemory(options: MemoryOptions) {
 
   /** Save a fact. Same text again is a no-op; the same topic replaces the older fact. */
   async function remember(owner: string, input: RememberInput): Promise<Memory> {
-    const text = input.text.trim().slice(0, MAX_MEMORY_CHARS)
+    const text = firstChars(input.text.trim(), MAX_MEMORY_CHARS)
     if (!text) throw new Error("A memory needs text.")
     const at = now()
 
@@ -151,10 +157,13 @@ export function createMemory(options: MemoryOptions) {
 
   async function rowsByIds(owner: string, ids: string[], at: number): Promise<Map<string, Row>> {
     if (ids.length === 0) return new Map()
-    const marks = ids.map(() => "?").join(", ")
+    // One JSON parameter: D1 takes at most 100 bound parameters a query.
     const { results } = await db
-      .prepare(`SELECT * FROM memories WHERE owner = ? AND id IN (${marks}) AND ${ALIVE}`)
-      .bind(owner, ...ids, at)
+      .prepare(
+        `SELECT * FROM memories
+         WHERE owner = ? AND id IN (SELECT value FROM json_each(?)) AND ${ALIVE}`,
+      )
+      .bind(owner, JSON.stringify(ids), at)
       .all<Row>()
     return new Map(results.map((r) => [r.id, r]))
   }
@@ -184,17 +193,21 @@ export function createMemory(options: MemoryOptions) {
     return results.map((r) => r.id)
   }
 
-  /** A topic named exactly, or a short query (a name, a number) found verbatim. */
+  /**
+   * A topic named exactly, or a short query (a name, a number) found verbatim. instr(),
+   * not LIKE: D1 refuses a LIKE pattern over 50 bytes (17 Bengali letters are enough),
+   * and there are no wildcards to escape.
+   */
   async function exactBranch(owner: string, query: string, at: number): Promise<string[]> {
     const q = query.trim()
     if (!q || q.length > 60) return []
     const { results } = await db
       .prepare(
         `SELECT id FROM memories
-         WHERE owner = ? AND ${ALIVE} AND (topic = ? OR text LIKE ? ESCAPE '\\')
+         WHERE owner = ? AND ${ALIVE} AND (topic = ? OR instr(lower(text), lower(?)) > 0)
          ORDER BY updated_at DESC LIMIT ?`,
       )
-      .bind(owner, at, normalizeTopic(q), `%${likeEscape(q)}%`, candidates)
+      .bind(owner, at, normalizeTopic(q), q, candidates)
       .all<{ id: string }>()
     return results.map((r) => r.id)
   }

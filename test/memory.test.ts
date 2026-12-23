@@ -167,3 +167,25 @@ test("workersAiEmbed reads the first vector and fails soft", async () => {
   })
   assert.deepEqual(await down("hi"), [])
 })
+
+test("a long query in any script stays inside D1's LIKE limit", async () => {
+  const { memory } = setup()
+  const text = "আমার বোন প্রতি রবিবার সকালে সাঁতার কাটতে যায়"
+  await memory.remember("ana", { text })
+  const out = await memory.recall("ana", "প্রতি রবিবার সকালে সাঁতার কাটতে")
+  assert.equal(out[0]?.text, text)
+  assert.ok(out[0]!.via.includes("exact"))
+})
+
+test("more candidates than D1 has bound parameters", async () => {
+  const db = sqliteD1()
+  const memory = createMemory({ db, index: memoryIndex(), embed: async () => [], candidates: 150 })
+  for (let i = 0; i < 120; i++) await memory.remember("ana", { text: `Plant number ${i}` })
+  assert.equal((await memory.recall("ana", "plant", 200)).length, 120)
+})
+
+test("a long memory is cut between characters, not through one", async () => {
+  const { memory } = setup()
+  const saved = await memory.remember("ana", { text: "a".repeat(3999) + "🌱🌱" })
+  assert.equal(saved.text, "a".repeat(3999) + "🌱")
+})
