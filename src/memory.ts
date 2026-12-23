@@ -53,7 +53,7 @@ const ALIVE = "status = 'active' AND (forget_after IS NULL OR forget_after > ?)"
 /** Words of one query that go into the keyword search: a pasted page stays a small query. */
 const MAX_QUERY_WORDS = 32
 const STOPWORDS = new Set(
-  "a an and are as at be by did do does for from has have how i in is it me my of on or our so that the their them they this to was we were what when where which who why will with you your".split(
+  "a about am an and any are as at be by can could did do does for from has have how i in is it know me my of on or our please remember should so tell that the their them they this to was we were what when where which who why will with would you your".split(
     " ",
   ),
 )
@@ -74,8 +74,9 @@ function toMemory(row: Row): Memory {
 /** Words worth searching for, as an FTS5 query: each quoted (no operator injection), OR'd. */
 export function ftsQuery(query: string): string | null {
   const words = query
+    .normalize("NFC")
     .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u)
+    .split(/[^\p{L}\p{N}\p{M}]+/u)
     .filter((w) => w.length > 1 && !STOPWORDS.has(w))
   if (words.length === 0) return null
   return [...new Set(words)]
@@ -89,8 +90,14 @@ function firstChars(text: string, n: number): string {
   return text.length <= n ? text : Array.from(text).slice(0, n).join("")
 }
 
+/** "Home city", "home-city" and "home_city" are one topic. */
 function normalizeTopic(topic: string): string {
-  return topic.trim().toLowerCase().replace(/\s+/g, "_")
+  return topic
+    .normalize("NFC")
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}\p{M}]+/u)
+    .filter(Boolean)
+    .join("_")
 }
 
 export function createMemory(options: MemoryOptions) {
@@ -165,10 +172,10 @@ export function createMemory(options: MemoryOptions) {
   }
 
   async function save(owner: string, input: RememberInput, saidAt?: number): Promise<Memory | null> {
-    const text = firstChars(input.text.trim(), MAX_MEMORY_CHARS)
+    const text = firstChars(input.text.normalize("NFC").trim(), MAX_MEMORY_CHARS)
     if (!text) throw new Error("A memory needs text.")
     const at = now()
-    const named = input.topic ? normalizeTopic(input.topic) : null
+    const named = (input.topic && normalizeTopic(input.topic)) || null
     if (saidAt !== undefined && (await wasForgotten(db, owner, named, text, saidAt))) return null
 
     const same = await db
@@ -258,9 +265,10 @@ export function createMemory(options: MemoryOptions) {
     if (!match) return []
     const { results } = await db
       .prepare(
-        `SELECT m.id FROM memories_fts f JOIN memories m ON m.rowid = f.rowid
-         WHERE memories_fts MATCH ? AND m.owner = ? AND m.${ALIVE}
-         ORDER BY bm25(memories_fts) LIMIT ?`,
+        // A word in the topic counts double.
+        `SELECT m.id FROM memories_search f JOIN memories m ON m.rowid = f.rowid
+         WHERE memories_search MATCH ? AND m.owner = ? AND m.${ALIVE}
+         ORDER BY bm25(memories_search, 2.0, 1.0) LIMIT ?`,
       )
       .bind(match, owner, at, candidates)
       .all<{ id: string }>()
@@ -273,7 +281,7 @@ export function createMemory(options: MemoryOptions) {
    * and there are no wildcards to escape.
    */
   async function exactBranch(owner: string, query: string, at: number): Promise<string[]> {
-    const q = query.trim()
+    const q = query.normalize("NFC").trim()
     if (!q || q.length > 60) return []
     const { results } = await db
       .prepare(
