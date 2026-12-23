@@ -41,6 +41,8 @@ type Row = {
   updated_at: number
 }
 
+/** Ids per index call. */
+const DELETE_BATCH = 100
 const ALIVE = "status = 'active' AND (forget_after IS NULL OR forget_after > ?)"
 /** Words of one query that go into the keyword search: a pasted page stays a small query. */
 const MAX_QUERY_WORDS = 32
@@ -98,11 +100,44 @@ export function createMemory(options: MemoryOptions) {
       const values = await embed(text)
       if (values.length === 0) return false
       await index.upsert([{ id, values, metadata: { owner } }])
-      await db.prepare("UPDATE memories SET embedded = 1 WHERE id = ?").bind(id).run()
+      const out = await db.prepare("UPDATE memories SET embedded = 1 WHERE id = ?").bind(id).run()
+      // Forgotten while it was being embedded: the vector mustn't outlive it.
+      if (out.meta.changes === 0) await dropVectors(owner, [id])
       return true
     } catch {
       return false // best effort: the memory stays, sync() retries the vector
     }
+  }
+
+  /** The statement that queues vectors for deletion, to batch with what orphans them. */
+  function queueDeletes(owner: string, ids: string[], at: number) {
+    return db
+      .prepare(
+        `INSERT OR IGNORE INTO memory_vector_deletes (id, owner, created_at)
+         SELECT value, ?, ? FROM json_each(?)`,
+      )
+      .bind(owner, at, JSON.stringify(ids))
+  }
+
+  /** Delete queued vectors from the index. What fails stays queued for sync(). */
+  async function flushDeletes(ids: string[]): Promise<void> {
+    for (let i = 0; i < ids.length; i += DELETE_BATCH) {
+      const chunk = ids.slice(i, i + DELETE_BATCH)
+      try {
+        await index.deleteByIds(chunk)
+        await db
+          .prepare("DELETE FROM memory_vector_deletes WHERE id IN (SELECT value FROM json_each(?))")
+          .bind(JSON.stringify(chunk))
+          .run()
+      } catch {
+        return
+      }
+    }
+  }
+
+  async function dropVectors(owner: string, ids: string[]): Promise<void> {
+    await queueDeletes(owner, ids, now()).run()
+    await flushDeletes(ids)
   }
 
   /**
@@ -160,8 +195,9 @@ export function createMemory(options: MemoryOptions) {
         .prepare("UPDATE memories SET status = 'superseded', replaced_by = ?, updated_at = ? WHERE id = ?")
         .bind(row.id, at, id),
     )
-    await db.batch([...supersede, insert])
-    if (older.length > 0) await index.deleteByIds(older).catch(() => undefined)
+    const queued = older.length > 0 ? [queueDeletes(owner, older, at)] : []
+    await db.batch([...supersede, insert, ...queued])
+    await flushDeletes(older)
 
     await addVector(row.id, owner, text)
     return toMemory(row)
@@ -252,11 +288,31 @@ export function createMemory(options: MemoryOptions) {
       .slice(0, limit)
   }
 
-  /** Hard-delete one memory and its vector. */
+  /**
+   * Hard-delete one memory, every earlier version it replaced, and their vectors. A newer
+   * memory that replaced this one is left alone.
+   */
   async function forget(owner: string, id: string): Promise<boolean> {
-    const out = await db.prepare("DELETE FROM memories WHERE owner = ? AND id = ?").bind(owner, id).run()
-    if (out.meta.changes === 0) return false
-    await index.deleteByIds([id]).catch(() => undefined)
+    const { results } = await db
+      .prepare(
+        `WITH RECURSIVE chain (id) AS (
+           SELECT id FROM memories WHERE owner = ?1 AND id = ?2
+           UNION
+           SELECT m.id FROM chain c JOIN memories m ON m.replaced_by = c.id AND m.owner = ?1
+         )
+         SELECT id FROM chain`,
+      )
+      .bind(owner, id)
+      .all<{ id: string }>()
+    const ids = results.map((r) => r.id)
+    if (ids.length === 0) return false
+    await db.batch([
+      queueDeletes(owner, ids, now()),
+      db
+        .prepare("DELETE FROM memories WHERE owner = ? AND id IN (SELECT value FROM json_each(?))")
+        .bind(owner, JSON.stringify(ids)),
+    ])
+    await flushDeletes(ids)
     return true
   }
 
@@ -276,15 +332,24 @@ export function createMemory(options: MemoryOptions) {
       .bind(owner)
       .all<{ id: string }>()
     const ids = results.map((r) => r.id)
-    await db.prepare("DELETE FROM memories WHERE owner = ?").bind(owner).run()
-    for (let i = 0; i < ids.length; i += 100) {
-      await index.deleteByIds(ids.slice(i, i + 100))
-    }
+    await db.batch([
+      queueDeletes(owner, ids, now()),
+      db.prepare("DELETE FROM memories WHERE owner = ?").bind(owner),
+    ])
+    await flushDeletes(ids)
     return ids.length
   }
 
-  /** Embed active memories that have no vector yet (an embed that failed). Run it on a cron. */
+  /**
+   * Run it on a cron: retries vector deletes the index didn't take, then embeds active
+   * memories that have no vector yet. Returns how many were embedded.
+   */
   async function sync(limit = 50): Promise<number> {
+    const waiting = await db
+      .prepare("SELECT id FROM memory_vector_deletes ORDER BY created_at LIMIT ?")
+      .bind(limit)
+      .all<{ id: string }>()
+    await flushDeletes(waiting.results.map((r) => r.id))
     const { results } = await db
       .prepare("SELECT id, owner, text FROM memories WHERE embedded = 0 AND status = 'active' LIMIT ?")
       .bind(limit)

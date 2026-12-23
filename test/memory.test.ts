@@ -225,3 +225,62 @@ test("saying what was only read outside makes it the person's own", async () => 
   const again = await memory.remember("ana", { text: "Flight leaves at 9", source: "outside" })
   assert.equal(again.id, said.id)
 })
+
+test("forgetting a memory takes its earlier versions with it", async () => {
+  const { memory, db } = setup()
+  await memory.remember("ana", { text: "Lives on Marigold Street", topic: "address" })
+  await memory.remember("ana", { text: "Lives on Juniper Street", topic: "address" })
+  const now = await memory.remember("ana", { text: "Lives on Cedar Street", topic: "address" })
+  await memory.remember("ana", { text: "Has a bicycle" })
+
+  assert.equal(await memory.forget("ana", now.id), true)
+  assert.deepEqual(
+    (await memory.exportAll("ana")).map((m) => m.text),
+    ["Has a bicycle"],
+  )
+  const indexed = db.raw.prepare("SELECT count(*) AS n FROM memories_fts WHERE memories_fts MATCH 'street'").get()
+  assert.equal(indexed?.n, 0)
+})
+
+test("a vector delete that fails is retried by sync", async () => {
+  const db = sqliteD1()
+  const index = memoryIndex()
+  let down = false
+  const memory = createMemory({
+    db,
+    index: {
+      ...index,
+      deleteByIds: async (ids) => {
+        if (down) throw new Error("index busy")
+        return index.deleteByIds(ids)
+      },
+    },
+    embed: conceptEmbed,
+  })
+  const a = await memory.remember("ana", { text: "Has a dog" })
+  await memory.remember("ana", { text: "Has a flight" })
+  down = true
+  assert.equal(await memory.forget("ana", a.id), true)
+  assert.equal(await memory.deleteAll("ana"), 1)
+  assert.equal(index.size(), 2)
+
+  down = false
+  await memory.sync()
+  assert.equal(index.size(), 0)
+  assert.equal(db.raw.prepare("SELECT count(*) AS n FROM memory_vector_deletes").get()?.n, 0)
+})
+
+test("a memory forgotten while being embedded leaves no vector", async () => {
+  const db = sqliteD1()
+  const index = memoryIndex()
+  const memory = createMemory({
+    db,
+    index,
+    embed: async (text) => {
+      db.raw.exec("DELETE FROM memories")
+      return conceptEmbed(text)
+    },
+  })
+  await memory.remember("ana", { text: "Has a dog" })
+  assert.equal(index.size(), 0)
+})
