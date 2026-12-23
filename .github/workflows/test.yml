@@ -14,3 +14,14 @@ jobs:
       - run: npm install --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
+      # dist/ is what people install: it must match src/.
+      - run: rm -rf dist && npm run build && git status --porcelain dist && test -z "$(git status --porcelain dist)"
+      # ...and an installed copy must import, with its migrations.
+      - run: |
+          dir="$(mktemp -d)"
+          npm pack --pack-destination "$dir"
+          cd "$dir"
+          echo '{"type":"module"}' > package.json
+          npm install --no-audit --no-fund ./d1-memory-*.tgz
+          test -f node_modules/d1-memory/migrations/0001_memories.sql
+          node -e "import('d1-memory').then((m) => { if (typeof m.createMemory !== 'function') process.exit(1) })"
