@@ -6,7 +6,7 @@ Vector search alone misses names, codes and dates ("QX7P2K", "Biscuit"); keyword
 
 ```
 query ─┬─ vector   (Vectorize, cosine, filtered by owner) ─┐
-       ├─ keyword  (D1 FTS5, BM25)                          ├─ RRF (k = 60) → + small recency boost → D1 check → results
+       ├─ keyword  (D1 FTS5, BM25; topic and text)          ├─ RRF (k = 60) → + small recency boost → D1 check → results
        └─ exact    (topic name, or the text verbatim)      ─┘
 ```
 

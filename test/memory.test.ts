@@ -238,7 +238,7 @@ test("forgetting a memory takes its earlier versions with it", async () => {
     (await memory.exportAll("ana")).map((m) => m.text),
     ["Has a bicycle"],
   )
-  const indexed = db.raw.prepare("SELECT count(*) AS n FROM memories_fts WHERE memories_fts MATCH 'street'").get()
+  const indexed = db.raw.prepare("SELECT count(*) AS n FROM memories_search WHERE memories_search MATCH 'street'").get()
   assert.equal(indexed?.n, 0)
 })
 
@@ -342,4 +342,37 @@ test("deleteAll leaves no row; blocking a restore is opt-in", async () => {
   await memory.deleteAll("ana", { blockRestore: true })
   assert.deepEqual(rows(), [0, 1, 0])
   assert.equal(await memory.rememberEarlier("ana", old), null)
+})
+
+test("keywords match plurals and the topic", async () => {
+  const { memory } = setup(async () => [])
+  await memory.remember("ana", { text: "Allergy: shellfish" })
+  await memory.remember("ana", { text: "Planning one trip to the hills" })
+  await memory.remember("ana", { text: "Pune", topic: "home city" })
+  assert.equal((await memory.recall("ana", "my allergies"))[0]?.text, "Allergy: shellfish")
+  assert.match((await memory.recall("ana", "any trips coming up?"))[0]!.text, /trip/)
+  assert.equal((await memory.recall("ana", "which city is home?"))[0]?.text, "Pune")
+})
+
+test("Hindi and Bengali words stay whole", async () => {
+  const { memory } = setup(async () => [])
+  await memory.remember("ana", { text: "बेटी तैराकी सीखती है" })
+  await memory.remember("ana", { text: "बाटी खाना पसंद है" })
+  await memory.remember("ana", { text: "ঠাকুমা গান ভালোবাসেন" })
+  assert.deepEqual(
+    (await memory.recall("ana", "बेटी क्या सीखती")).map((m) => m.text),
+    ["बेटी तैराकी सीखती है"],
+  )
+  assert.equal((await memory.recall("ana", "ঠাকুমা কী ভালোবাসেন"))[0]?.text, "ঠাকুমা গান ভালোবাসেন")
+})
+
+test("topics written differently are one topic", async () => {
+  const { memory } = setup()
+  await memory.remember("ana", { text: "Lives in Pune", topic: "Home City" })
+  await memory.remember("ana", { text: "Lives in Delhi", topic: "home-city" })
+  const active = (await memory.exportAll("ana")).filter((m) => m.status === "active")
+  assert.deepEqual(
+    active.map((m) => [m.text, m.topic]),
+    [["Lives in Delhi", "home_city"]],
+  )
 })
