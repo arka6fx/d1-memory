@@ -1,6 +1,7 @@
 import { duplicatesOf } from "./duplicates.ts"
 import { markAllForgotten, markForgotten, wasForgotten } from "./forgotten.ts"
 import { rrf } from "./rrf.ts"
+import { scanText, type ScanReason } from "./scan.ts"
 import type { D1Like, Embed, Memory, MemorySource, Recalled, VectorIndex } from "./types.ts"
 
 export type MemoryOptions = {
@@ -22,6 +23,12 @@ export type MemoryOptions = {
    * true.
    */
   mergeDuplicates?: boolean
+  /**
+   * Refuse secrets, hidden characters and obvious instructions in memories whose source is
+   * "agent" or "outside" (see scanText). What the person says is never checked. Default
+   * true.
+   */
+  scan?: boolean
   now?: () => number
   newId?: () => string
 }
@@ -41,6 +48,16 @@ export type EarlierInput = RememberInput & {
 }
 
 export const MAX_MEMORY_CHARS = 4000
+
+/** remember() refused to keep a memory. The message never holds the text. */
+export class MemoryRefused extends Error {
+  readonly reason: ScanReason
+  constructor(reason: ScanReason) {
+    super(`Memory not saved: ${reason}.`)
+    this.name = "MemoryRefused"
+    this.reason = reason
+  }
+}
 
 type Row = {
   id: string
@@ -113,6 +130,7 @@ export function createMemory(options: MemoryOptions) {
   const recency = options.recency ?? { weight: 0.001, halfLifeDays: 90 }
   const now = options.now ?? Date.now
   const mergeDuplicates = options.mergeDuplicates ?? true
+  const scan = options.scan ?? true
   const newId = options.newId ?? (() => crypto.randomUUID())
 
   async function addVector(id: string, owner: string, text: string): Promise<boolean> {
@@ -175,12 +193,20 @@ export function createMemory(options: MemoryOptions) {
    */
   async function rememberEarlier(owner: string, input: EarlierInput): Promise<Memory | null> {
     if (!Number.isFinite(input.saidAt)) throw new Error("saidAt must be a time in Unix ms.")
-    return save(owner, input, input.saidAt)
+    try {
+      return await save(owner, input, input.saidAt)
+    } catch (error) {
+      if (error instanceof MemoryRefused) return null // one bad fact doesn't stop a batch
+      throw error
+    }
   }
 
   async function save(owner: string, input: RememberInput, saidAt?: number): Promise<Memory | null> {
     const text = firstChars(input.text.normalize("NFC").trim(), MAX_MEMORY_CHARS)
     if (!text) throw new Error("A memory needs text.")
+    const source = input.source ?? "user"
+    const refused = scan && source !== "user" ? scanText(`${input.topic ?? ""}\n${text}`) : null
+    if (refused) throw new MemoryRefused(refused)
     const at = now()
     const named = (input.topic && normalizeTopic(input.topic)) || null
     if (saidAt !== undefined && (await wasForgotten(db, owner, named, text, saidAt))) return null
@@ -189,7 +215,6 @@ export function createMemory(options: MemoryOptions) {
       .prepare(`SELECT * FROM memories WHERE owner = ? AND text = ? AND ${ALIVE} LIMIT 1`)
       .bind(owner, text, at)
       .first<Row>()
-    const source = input.source ?? "user"
     const own = source !== "outside"
     // Unless the person (or the agent, from them) now says what was only read outside:
     // then it's saved again as theirs, replacing the outside copy.

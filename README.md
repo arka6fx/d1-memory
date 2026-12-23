@@ -16,6 +16,7 @@ D1 is the source of truth: a vector the index still holds for a deleted or repla
 - **Facts that expire:** `forgetAfter` leaves a memory out of recall after a date.
 - **Learning from old messages:** a background job that reads past chats saves with `rememberEarlier(owner, { text, topic, saidAt })`. It never replaces something said later, and it won't bring back what was forgotten since (matched by the same topic or the same words, not by meaning).
 - **Provenance:** each memory records its `source`: `user`, `agent` or `outside` (saved after reading a page or an email). Treat `outside` memories as data, not instructions. An `outside` memory never replaces a `user` or `agent` one on the same topic: both stay, so an email can't overwrite what the person said.
+- **A check on what the agent writes:** `agent` and `outside` memories that look like a secret (keys, card numbers, "password is ..."), carry hidden characters or read like a prompt injection are refused: `remember` throws `MemoryRefused`, `rememberEarlier` returns `null`. It is a short, English-only list, not a security boundary. `scan: false` turns it off.
 - **Embeddings are best effort:** if the model is down the memory is still saved and found by keywords; `sync()` on a cron adds the vector later.
 - **Privacy:** every query is scoped to one owner. `exportAll` and `deleteAll` (rows and vectors) are built in.
 
