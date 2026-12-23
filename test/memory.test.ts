@@ -284,3 +284,62 @@ test("a memory forgotten while being embedded leaves no vector", async () => {
   await memory.remember("ana", { text: "Has a dog" })
   assert.equal(index.size(), 0)
 })
+
+test("an older message never replaces something said later", async () => {
+  const { memory, tick, at } = setup()
+  const monday = at()
+  tick(2 * DAY)
+  await memory.remember("ana", { text: "Works at the library", topic: "job" })
+  assert.equal(
+    await memory.rememberEarlier("ana", { text: "Works at the bakery", topic: "job", saidAt: monday }),
+    null,
+  )
+  assert.deepEqual(
+    (await memory.exportAll("ana")).map((m) => m.text),
+    ["Works at the library"],
+  )
+  // Between two old messages, the later one wins.
+  const first = { text: "Takes the bus", topic: "commute", saidAt: monday }
+  assert.ok(await memory.rememberEarlier("ana", first))
+  assert.ok(await memory.rememberEarlier("ana", { text: "Cycles", topic: "commute", saidAt: monday + DAY }))
+  assert.equal(await memory.rememberEarlier("ana", first), null)
+})
+
+test("an older message doesn't bring back what was forgotten", async () => {
+  const { memory, db, tick, at } = setup()
+  const before = at()
+  const a = await memory.remember("ana", { text: "Keeps bees on the roof", topic: "beekeeping" })
+  tick(DAY)
+  await memory.forget("ana", a.id)
+  const again = [
+    { text: "Looks after a rooftop hive", topic: "beekeeping", saidAt: before },
+    { text: "keeps bees on the roof.", saidAt: before },
+  ]
+  for (const input of again) assert.equal(await memory.rememberEarlier("ana", input), null)
+  assert.ok(await memory.rememberEarlier("ana", { text: "Plays chess", saidAt: before }))
+  const kept = JSON.stringify(db.raw.prepare("SELECT * FROM memory_forgotten").all())
+  assert.doesNotMatch(kept, /bees|beekeeping/i)
+
+  // Said again afterwards, it's saved.
+  tick(DAY)
+  assert.ok(await memory.rememberEarlier("ana", { ...again[0]!, saidAt: at() }))
+})
+
+test("deleteAll leaves no row; blocking a restore is opt-in", async () => {
+  const { memory, db, at } = setup()
+  const rows = () =>
+    ["memories", "memory_forgotten", "memory_vector_deletes"].map(
+      (table) => db.raw.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n,
+    )
+  const old = { text: "Likes tea", saidAt: at() - DAY }
+  const a = await memory.remember("ana", { text: "Plays chess" })
+  await memory.forget("ana", a.id)
+  await memory.remember("ana", { text: "Has a kite" })
+  await memory.deleteAll("ana")
+  assert.deepEqual(rows(), [0, 0, 0])
+  assert.ok(await memory.rememberEarlier("ana", old))
+
+  await memory.deleteAll("ana", { blockRestore: true })
+  assert.deepEqual(rows(), [0, 1, 0])
+  assert.equal(await memory.rememberEarlier("ana", old), null)
+})
