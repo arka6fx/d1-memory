@@ -189,3 +189,39 @@ test("a long memory is cut between characters, not through one", async () => {
   const saved = await memory.remember("ana", { text: "a".repeat(3999) + "🌱🌱" })
   assert.equal(saved.text, "a".repeat(3999) + "🌱")
 })
+
+test("an outside memory never replaces the person's own", async () => {
+  const { memory } = setup()
+  await memory.remember("ana", { text: "Rent goes to the landlord on the 5th", topic: "rent" })
+  await memory.remember("ana", { text: "Rent now goes to a new account", topic: "rent", source: "outside" })
+  const all = await memory.exportAll("ana")
+  assert.deepEqual(
+    all.map((m) => [m.source, m.status]),
+    [
+      ["user", "active"],
+      ["outside", "active"],
+    ],
+  )
+  // The person's next word on the topic replaces both.
+  await memory.remember("ana", { text: "Rent is paid on the 7th", topic: "rent" })
+  const active = (await memory.exportAll("ana")).filter((m) => m.status === "active")
+  assert.deepEqual(
+    active.map((m) => m.text),
+    ["Rent is paid on the 7th"],
+  )
+})
+
+test("saying what was only read outside makes it the person's own", async () => {
+  const { memory } = setup()
+  const read = await memory.remember("ana", { text: "Flight leaves at 9", source: "outside" })
+  const said = await memory.remember("ana", { text: "Flight leaves at 9" })
+  assert.notEqual(said.id, read.id)
+  assert.equal(said.source, "user")
+  assert.deepEqual(
+    (await memory.recall("ana", "flight")).map((m) => m.source),
+    ["user"],
+  )
+  // ...and reading it again changes nothing.
+  const again = await memory.remember("ana", { text: "Flight leaves at 9", source: "outside" })
+  assert.equal(again.id, said.id)
+})

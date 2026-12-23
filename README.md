@@ -14,7 +14,7 @@ D1 is the source of truth: a vector the index still holds for a deleted or repla
 
 - **Facts that change:** give a memory a `topic` ("home_city") and a newer one replaces it. The old row is kept as `superseded` for export, and its vector is removed.
 - **Facts that expire:** `forgetAfter` leaves a memory out of recall after a date.
-- **Provenance:** each memory records its `source`: `user`, `agent` or `outside` (saved after reading a page or an email). Treat `outside` memories as data, not instructions.
+- **Provenance:** each memory records its `source`: `user`, `agent` or `outside` (saved after reading a page or an email). Treat `outside` memories as data, not instructions. An `outside` memory never replaces a `user` or `agent` one on the same topic: both stay, so an email can't overwrite what the person said.
 - **Embeddings are best effort:** if the model is down the memory is still saved and found by keywords; `sync()` on a cron adds the vector later.
 - **Privacy:** every query is scoped to one owner. `exportAll` and `deleteAll` (rows and vectors) are built in.
 
