@@ -40,6 +40,10 @@ export type RememberInput = {
   source?: MemorySource
   /** Unix ms after which recall leaves it out. */
   forgetAfter?: number
+  /** Who it is about, for recall's person filter. */
+  person?: string
+  /** Which day it is about ("2026-11-03"), for recall's date filter. */
+  date?: string
 }
 
 export type EarlierInput = RememberInput & {
@@ -47,7 +51,24 @@ export type EarlierInput = RememberInput & {
   saidAt: number
 }
 
+export type LessonInput = {
+  /** The tool or app it is about ("calendar"). */
+  tool: string
+  text: string
+  /** Never "outside": a lesson steers the next tool call. Default "agent". */
+  source?: Exclude<MemorySource, "outside">
+}
+
+export type RecallFilters = {
+  person?: string
+  date?: string
+  /** What the app knows. A filter whose value isn't exactly one of these is ignored. */
+  known?: { people?: readonly string[]; dates?: readonly string[] }
+}
+
 export const MAX_MEMORY_CHARS = 4000
+/** Lessons kept for each tool. */
+export const LESSONS_PER_TOOL = 3
 
 /** remember() refused to keep a memory. The message never holds the text. */
 export class MemoryRefused extends Error {
@@ -66,6 +87,9 @@ type Row = {
   topic: string | null
   source: MemorySource
   forget_after: number | null
+  lesson_for: string | null
+  person: string | null
+  about_date: string | null
   created_at: number
   updated_at: number
 }
@@ -73,6 +97,9 @@ type Row = {
 /** Ids per index call. */
 const DELETE_BATCH = 100
 const ALIVE = "status = 'active' AND (forget_after IS NULL OR forget_after > ?)"
+/** What plain recall searches: no lessons, narrowed by person and date (see labelArgs). */
+const RECALLABLE =
+  "lesson_for IS NULL AND (? IS NULL OR person = ?) AND (? IS NULL OR about_date = ?)"
 /** Words of one query that go into the keyword search: a pasted page stays a small query. */
 const MAX_QUERY_WORDS = 32
 const STOPWORDS = new Set(
@@ -89,6 +116,9 @@ function toMemory(row: Row): Memory {
     topic: row.topic,
     source: row.source,
     forgetAfter: row.forget_after,
+    tool: row.lesson_for,
+    person: row.person,
+    date: row.about_date,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
@@ -123,6 +153,24 @@ function normalizeTopic(topic: string): string {
     .join("_")
 }
 
+type Labels = { person: string | null; date: string | null }
+
+/** A person or date as it is stored and compared. */
+function label(value: string | undefined): string | null {
+  return value?.normalize("NFC").trim() || null
+}
+
+/** A filter's value if the app knows it, else null: it is ignored, never guessed at. */
+function knownLabel(value: string | undefined, known: readonly string[] = []): string | null {
+  const wanted = label(value)
+  return wanted && known.some((k) => label(k) === wanted) ? wanted : null
+}
+
+/** RECALLABLE's parameters. */
+function labelArgs({ person, date }: Labels) {
+  return [person, person, date, date]
+}
+
 export function createMemory(options: MemoryOptions) {
   const { db, index, embed } = options
   const candidates = options.candidates ?? 30
@@ -133,11 +181,17 @@ export function createMemory(options: MemoryOptions) {
   const scan = options.scan ?? true
   const newId = options.newId ?? (() => crypto.randomUUID())
 
-  async function addVector(id: string, owner: string, text: string): Promise<boolean> {
+  async function addVector(
+    id: string,
+    owner: string,
+    text: string,
+    { person, date }: Labels,
+  ): Promise<boolean> {
     try {
       const values = await embed(text)
       if (values.length === 0) return false
-      await index.upsert([{ id, values, metadata: { owner } }])
+      const metadata = { owner, ...(person && { person }), ...(date && { date }) }
+      await index.upsert([{ id, values, metadata }])
       const out = await db.prepare("UPDATE memories SET embedded = 1 WHERE id = ?").bind(id).run()
       // Forgotten while it was being embedded: the vector mustn't outlive it.
       if (out.meta.changes === 0) await dropVectors(owner, [id])
@@ -205,15 +259,22 @@ export function createMemory(options: MemoryOptions) {
     const text = firstChars(input.text.normalize("NFC").trim(), MAX_MEMORY_CHARS)
     if (!text) throw new Error("A memory needs text.")
     const source = input.source ?? "user"
-    const refused = scan && source !== "user" ? scanText(`${input.topic ?? ""}\n${text}`) : null
+    const checked = [input.topic, input.person, input.date, text].join("\n")
+    const refused = scan && source !== "user" ? scanText(checked) : null
     if (refused) throw new MemoryRefused(refused)
     const at = now()
     const named = (input.topic && normalizeTopic(input.topic)) || null
+    const person = label(input.person)
+    const date = label(input.date)
     if (saidAt !== undefined && (await wasForgotten(db, owner, named, text, saidAt))) return null
 
     const same = await db
-      .prepare(`SELECT * FROM memories WHERE owner = ? AND text = ? AND ${ALIVE} LIMIT 1`)
-      .bind(owner, text, at)
+      .prepare(
+        `SELECT * FROM memories
+         WHERE owner = ? AND text = ? AND lesson_for IS NULL AND person IS ? AND about_date IS ?
+           AND ${ALIVE} LIMIT 1`,
+      )
+      .bind(owner, text, person, date, at)
       .first<Row>()
     const own = source !== "outside"
     // Unless the person (or the agent, from them) now says what was only read outside:
@@ -229,6 +290,9 @@ export function createMemory(options: MemoryOptions) {
       topic,
       source,
       forget_after: input.forgetAfter ?? null,
+      lesson_for: null,
+      person,
+      about_date: date,
       created_at: at,
       updated_at: at,
     }
@@ -251,10 +315,11 @@ export function createMemory(options: MemoryOptions) {
     const insert = db
       .prepare(
         `INSERT INTO memories
-           (id, owner, text, topic, source, forget_after, created_at, updated_at, said_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, owner, text, topic, source, forget_after, created_at, updated_at, said_at,
+            person, about_date)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .bind(row.id, owner, text, topic, row.source, row.forget_after, at, at, saidAt ?? null)
+      .bind(row.id, owner, text, topic, source, row.forget_after, at, at, saidAt ?? null, person, date)
     const supersede = older.map((id) =>
       db
         .prepare("UPDATE memories SET status = 'superseded', replaced_by = ?, updated_at = ? WHERE id = ?")
@@ -264,45 +329,121 @@ export function createMemory(options: MemoryOptions) {
     await db.batch([...supersede, insert, ...queued])
     await flushDeletes(older)
 
-    await addVector(row.id, owner, text)
+    await addVector(row.id, owner, text, { person, date })
     return toMemory(row)
   }
 
-  async function rowsByIds(owner: string, ids: string[], at: number): Promise<Map<string, Row>> {
+  /**
+   * Save what was learned about using a tool. Each tool keeps its newest three; older ones
+   * are deleted. Lessons are read by key with lessons(), so they get no vector.
+   */
+  async function rememberLesson(owner: string, input: LessonInput): Promise<Memory> {
+    const tool = normalizeTopic(input.tool)
+    const text = firstChars(input.text.normalize("NFC").trim(), MAX_MEMORY_CHARS)
+    if (!tool) throw new Error("A lesson needs a tool.")
+    if (!text) throw new Error("A memory needs text.")
+    const source = input.source ?? "agent"
+    // Also for callers without types.
+    if ((source as MemorySource) === "outside") throw new Error("A lesson can't come from outside.")
+    const refused = scan && source !== "user" ? scanText(`${input.tool}\n${text}`) : null
+    if (refused) throw new MemoryRefused(refused)
+
+    const { results: kept } = await db
+      .prepare("SELECT * FROM memories WHERE owner = ? AND lesson_for = ? ORDER BY created_at DESC, rowid DESC")
+      .bind(owner, tool)
+      .all<Row>()
+    const same = kept.find((r) => r.text === text)
+    if (same) return toMemory(same)
+
+    const at = now()
+    const row: Row = {
+      id: newId(),
+      owner,
+      text,
+      topic: null,
+      source,
+      forget_after: null,
+      lesson_for: tool,
+      person: null,
+      about_date: null,
+      created_at: at,
+      updated_at: at,
+    }
+    const insert = db
+      .prepare(
+        `INSERT INTO memories (id, owner, text, source, lesson_for, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(row.id, owner, text, source, tool, at, at)
+    const dropped = kept.slice(LESSONS_PER_TOOL - 1).map((r) => r.id)
+    const drop =
+      dropped.length > 0
+        ? [
+            queueDeletes(owner, dropped, at),
+            db
+              .prepare("DELETE FROM memories WHERE owner = ? AND id IN (SELECT value FROM json_each(?))")
+              .bind(owner, JSON.stringify(dropped)),
+          ]
+        : []
+    await db.batch([insert, ...drop])
+    await flushDeletes(dropped)
+    return toMemory(row)
+  }
+
+  /** The lessons for a tool that is about to run, newest first. */
+  async function lessons(owner: string, tool: string): Promise<Memory[]> {
+    const { results } = await db
+      .prepare(
+        `SELECT * FROM memories WHERE owner = ? AND lesson_for = ?
+         ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      )
+      .bind(owner, normalizeTopic(tool), LESSONS_PER_TOOL)
+      .all<Row>()
+    return results.map(toMemory)
+  }
+
+  async function rowsByIds(
+    owner: string,
+    ids: string[],
+    at: number,
+    labels: Labels,
+  ): Promise<Map<string, Row>> {
     if (ids.length === 0) return new Map()
     // One JSON parameter: D1 takes at most 100 bound parameters a query.
     const { results } = await db
       .prepare(
         `SELECT * FROM memories
-         WHERE owner = ? AND id IN (SELECT value FROM json_each(?)) AND ${ALIVE}`,
+         WHERE owner = ? AND id IN (SELECT value FROM json_each(?))
+           AND ${RECALLABLE} AND ${ALIVE}`,
       )
-      .bind(owner, JSON.stringify(ids), at)
+      .bind(owner, JSON.stringify(ids), ...labelArgs(labels), at)
       .all<Row>()
     return new Map(results.map((r) => [r.id, r]))
   }
 
-  async function vectorBranch(owner: string, query: string): Promise<string[]> {
+  async function vectorBranch(owner: string, query: string, { person, date }: Labels): Promise<string[]> {
     try {
       const values = await embed(query)
       if (values.length === 0) return []
-      const { matches } = await index.query(values, { topK: candidates, filter: { owner } })
+      const filter = { owner, ...(person && { person }), ...(date && { date }) }
+      const { matches } = await index.query(values, { topK: candidates, filter })
       return matches.map((m) => m.id)
     } catch {
       return [] // the keyword and exact branches still answer
     }
   }
 
-  async function keywordBranch(owner: string, query: string, at: number): Promise<string[]> {
+  async function keywordBranch(owner: string, query: string, at: number, labels: Labels): Promise<string[]> {
     const match = ftsQuery(query)
     if (!match) return []
     const { results } = await db
       .prepare(
         // A word in the topic counts double.
         `SELECT m.id FROM memories_search f JOIN memories m ON m.rowid = f.rowid
-         WHERE memories_search MATCH ? AND m.owner = ? AND m.${ALIVE}
+         WHERE memories_search MATCH ? AND m.owner = ? AND ${RECALLABLE} AND m.${ALIVE}
          ORDER BY bm25(memories_search, 2.0, 1.0) LIMIT ?`,
       )
-      .bind(match, owner, at, candidates)
+      .bind(match, owner, ...labelArgs(labels), at, candidates)
       .all<{ id: string }>()
     return results.map((r) => r.id)
   }
@@ -312,37 +453,54 @@ export function createMemory(options: MemoryOptions) {
    * not LIKE: D1 refuses a LIKE pattern over 50 bytes (17 Bengali letters are enough),
    * and there are no wildcards to escape.
    */
-  async function exactBranch(owner: string, query: string, at: number): Promise<string[]> {
+  async function exactBranch(owner: string, query: string, at: number, labels: Labels): Promise<string[]> {
     const q = query.normalize("NFC").trim()
     if (!q || q.length > 60) return []
     const { results } = await db
       .prepare(
         `SELECT id FROM memories
-         WHERE owner = ? AND ${ALIVE} AND (topic = ? OR instr(lower(text), lower(?)) > 0)
+         WHERE owner = ? AND ${RECALLABLE} AND ${ALIVE}
+           AND (topic = ? OR instr(lower(text), lower(?)) > 0)
          ORDER BY updated_at DESC LIMIT ?`,
       )
-      .bind(owner, at, normalizeTopic(q), q, candidates)
+      .bind(owner, ...labelArgs(labels), at, normalizeTopic(q), q, candidates)
       .all<{ id: string }>()
     return results.map((r) => r.id)
   }
 
-  /** The memories that best match a query, from all three branches, fused. */
-  async function recall(owner: string, query: string, limit = 8): Promise<Recalled[]> {
+  /**
+   * The memories that best match a query, from all three branches, fused. Lessons are left
+   * out. A known person or date narrows what each branch searches.
+   */
+  async function recall(
+    owner: string,
+    query: string,
+    limit = 8,
+    filters: RecallFilters = {},
+  ): Promise<Recalled[]> {
     const at = now()
+    const labels = {
+      person: knownLabel(filters.person, filters.known?.people),
+      date: knownLabel(filters.date, filters.known?.dates),
+    }
     const [vector, keyword, exact] = await Promise.all([
-      vectorBranch(owner, query),
-      keywordBranch(owner, query, at),
-      exactBranch(owner, query, at),
+      vectorBranch(owner, query, labels),
+      keywordBranch(owner, query, at, labels),
+      exactBranch(owner, query, at, labels),
     ])
     // The vector index can hold stale ids (a deleted or superseded memory): D1 decides.
-    const rows = await rowsByIds(owner, [...new Set([...vector, ...keyword, ...exact])], at)
+    const rows = await rowsByIds(owner, [...new Set([...vector, ...keyword, ...exact])], at, labels)
     // Newest first, so that of two equal copies the newer is kept. A copy from outside
-    // is never merged with one of the person's own.
+    // is never merged with one of the person's own, nor one about another person or date.
     const copies = mergeDuplicates
       ? duplicatesOf(
           [...rows.values()]
             .sort((a, b) => b.updated_at - a.updated_at)
-            .map((r) => ({ id: r.id, text: r.text, group: r.source === "outside" ? "outside" : "own" })),
+            .map((r) => ({
+              id: r.id,
+              text: r.text,
+              group: JSON.stringify([r.source === "outside", r.person, r.about_date]),
+            })),
         )
       : new Map<string, string>()
     // Each list keeps a fact at its best place, under the copy that is shown.
@@ -374,14 +532,15 @@ export function createMemory(options: MemoryOptions) {
            UNION
            SELECT m.id FROM chain c JOIN memories m ON m.replaced_by = c.id AND m.owner = ?1
          )
-         SELECT m.id, m.topic, m.text FROM chain JOIN memories m ON m.id = chain.id`,
+         SELECT m.id, m.topic, m.text, m.lesson_for FROM chain JOIN memories m ON m.id = chain.id`,
       )
       .bind(owner, id)
-      .all<{ id: string; topic: string | null; text: string }>()
+      .all<{ id: string; topic: string | null; text: string; lesson_for: string | null }>()
     const ids = results.map((r) => r.id)
     if (ids.length === 0) return false
     await db.batch([
-      await markForgotten(db, owner, results, now()),
+      // A lesson leaves no marker: it mustn't block an ordinary fact in the same words.
+      await markForgotten(db, owner, results.filter((r) => r.lesson_for === null), now()),
       queueDeletes(owner, ids, now()),
       db
         .prepare("DELETE FROM memories WHERE owner = ? AND id IN (SELECT value FROM json_each(?))")
@@ -433,15 +592,19 @@ export function createMemory(options: MemoryOptions) {
       .all<{ id: string }>()
     await flushDeletes(waiting.results.map((r) => r.id))
     const { results } = await db
-      .prepare("SELECT id, owner, text FROM memories WHERE embedded = 0 AND status = 'active' LIMIT ?")
+      .prepare(
+        `SELECT * FROM memories
+         WHERE embedded = 0 AND status = 'active' AND lesson_for IS NULL LIMIT ?`,
+      )
       .bind(limit)
-      .all<{ id: string; owner: string; text: string }>()
+      .all<Row>()
     let done = 0
     for (const row of results) {
-      if (await addVector(row.id, row.owner, row.text)) done++
+      const labels = { person: row.person, date: row.about_date }
+      if (await addVector(row.id, row.owner, row.text, labels)) done++
     }
     return done
   }
 
-  return { remember, rememberEarlier, recall, forget, exportAll, deleteAll, sync }
+  return { remember, rememberEarlier, rememberLesson, lessons, recall, forget, exportAll, deleteAll, sync }
 }

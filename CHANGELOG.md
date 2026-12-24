@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+Upgrading: apply migration 0005 **before** deploying the new code. To use the filters,
+also create the Vectorize metadata indexes for `person` and `date` (see the README) before
+saving memories that have them: the index leaves out vectors written earlier. If you go back
+to 0.2.0 after saving lessons, its `recall` will return them as ordinary memories.
+
+### Added
+
+- Lessons per tool: `rememberLesson` and `lessons`, the newest three for each tool, never
+  part of `recall`.
+- `person` and `date` on a memory, and `recall` filters that apply only when the value is
+  exactly one the app passes as known.
+
+### Changed
+
+- A `Memory` now has `tool`, `person` and `date` (null when unset).
+- The same words about a different person or date are a separate memory.
+
 ## 0.2.0
 
 Upgrading: apply migrations 0002 to 0004 **before** deploying the new code
