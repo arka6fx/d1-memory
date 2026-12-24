@@ -43,6 +43,10 @@ export type Memory = {
     topic: string | null;
     source: MemorySource;
     forgetAfter: number | null;
+    /** For a lesson, the tool it is about; null for an ordinary memory. */
+    tool: string | null;
+    person: string | null;
+    date: string | null;
     createdAt: number;
     updatedAt: number;
 };

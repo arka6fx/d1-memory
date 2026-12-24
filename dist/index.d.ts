@@ -1,5 +1,5 @@
-export { MAX_MEMORY_CHARS, MemoryRefused, createMemory, ftsQuery } from "./memory.ts";
-export type { EarlierInput, MemoryOptions, RememberInput } from "./memory.ts";
+export { LESSONS_PER_TOOL, MAX_MEMORY_CHARS, MemoryRefused, createMemory, ftsQuery } from "./memory.ts";
+export type { EarlierInput, LessonInput, MemoryOptions, RecallFilters, RememberInput } from "./memory.ts";
 export { rrf } from "./rrf.ts";
 export { scanText } from "./scan.ts";
 export type { ScanReason } from "./scan.ts";
